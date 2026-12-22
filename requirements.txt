@@ -1,0 +1,14 @@
+discord.py>=2.6
+python-dotenv
+google-genai
+google-api-python-client
+newsapi-python
+gTTS
+qrcode
+Pillow
+requests
+aiohttp
+motor
+certifi
+psutil
+cachetools
