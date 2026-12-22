@@ -16,7 +16,6 @@ DEFAULT_CONFIG: dict = {
     "text_max_xp": 25,
     "text_cooldown": 60,
     "reaction_cooldown": 60,
-    "vc_cooldown": 60,
     "vc_xp_per_minute": 5,
     "vc_xp_enabled": True,
     "spam_channels_blacklist": [],
@@ -395,6 +394,7 @@ async def get_user_rank(
     guild_id: int,
     user_id: int,
     sort_by_vc: bool = False,
+    score: int | None = None,
 ) -> int | None:
     if not await ensure_indexes(bot):
         return None
@@ -404,16 +404,18 @@ async def get_user_rank(
     sort_field = "vc_xp" if sort_by_vc else "xp"
     try:
         async def _rank() -> int:
-            doc = await db[USERS_COLLECTION].find_one(
-                {"guild_id": guild_id, "user_id": user_id}
-            )
-            user = {**_copy_default_user(guild_id, user_id), **(doc or {})}
-            score = user.get(sort_field, 0)
+            resolved_score = score
+            if resolved_score is None:
+                doc = await db[USERS_COLLECTION].find_one(
+                    {"guild_id": guild_id, "user_id": user_id}
+                )
+                user = {**_copy_default_user(guild_id, user_id), **(doc or {})}
+                resolved_score = user.get(sort_field, 0)
             count = await db[USERS_COLLECTION].count_documents(
                 {
                     "guild_id": guild_id,
                     "in_server": True,
-                    sort_field: {"$gt": score},
+                    sort_field: {"$gt": resolved_score},
                 }
             )
             return count + 1

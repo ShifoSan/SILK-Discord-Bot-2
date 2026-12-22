@@ -1,16 +1,22 @@
 import discord
+from discord import ui
 
 from cogs.level_system._utils import database
-from .base import AdminConfigView, check_modal_admin
+from .base import (
+    COLOR_INFO,
+    AdminConfigView,
+    build_card_container,
+    check_modal_admin,
+    guild_icon_url,
+)
 
 _COOLDOWN_FIELDS = {
     "text": ("text_cooldown", "Text Cooldown"),
     "reaction": ("reaction_cooldown", "Reaction Cooldown"),
-    "vc": ("vc_cooldown", "VC Cooldown"),
 }
 
 
-class CooldownModal(discord.ui.Modal):
+class CooldownModal(ui.Modal):
     def __init__(
         self,
         bot: discord.Client,
@@ -19,6 +25,7 @@ class CooldownModal(discord.ui.Modal):
         config: dict,
         invoker_id: int,
         title: str = "Set Cooldown",
+        source_view: "CooldownSettingsView | None" = None,
     ) -> None:
         super().__init__(title=title)
         self.bot = bot
@@ -26,8 +33,9 @@ class CooldownModal(discord.ui.Modal):
         self.guild = guild
         self.config = config
         self.invoker_id = invoker_id
+        self.source_view = source_view
 
-        self.cd_input = discord.ui.TextInput(
+        self.cd_input = ui.TextInput(
             label="Cooldown in Seconds",
             style=discord.TextStyle.short,
             placeholder="e.g. 60",
@@ -55,8 +63,8 @@ class CooldownModal(discord.ui.Modal):
 
         await interaction.response.defer(ephemeral=True)
         field, label = spec
-        saved = await database.update_guild_config(self.bot, self.guild.id, {field: cd})
-        if not saved:
+        ok = await database.update_guild_config(self.bot, self.guild.id, {field: cd})
+        if not ok:
             await interaction.followup.send(
                 f"⚠️ Database unavailable — failed to update {label}.",
                 ephemeral=True,
@@ -64,6 +72,11 @@ class CooldownModal(discord.ui.Modal):
             return
 
         self.config[field] = cd
+        if self.source_view is not None:
+            await self.source_view.refresh_view(
+                interaction,
+                CooldownSettingsView(self.bot, self.guild, self.config, self.invoker_id),
+            )
         await interaction.followup.send(
             f"✅ {label} set to **{cd} seconds**.",
             ephemeral=True,
@@ -76,21 +89,39 @@ class CooldownSettingsView(AdminConfigView):
         bot: discord.Client,
         guild: discord.Guild,
         config: dict,
-        parent_view: discord.ui.View,
         invoker_id: int,
     ) -> None:
-        super().__init__(invoker_id, timeout=600)
+        super().__init__(invoker_id, timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.config = config
-        self.parent_view = parent_view
 
-    @discord.ui.button(label="Set Text Cooldown", style=discord.ButtonStyle.primary, row=0)
-    async def btn_text_cd(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
+        text_cd = config.get("text_cooldown", 60)
+        reaction_cd = config.get("reaction_cooldown", 60)
+
+        btn_text = ui.Button(label="Set Text Cooldown", style=discord.ButtonStyle.primary)
+        btn_text.callback = self._on_set_text
+
+        btn_reaction = ui.Button(label="Set Reaction Cooldown", style=discord.ButtonStyle.primary)
+        btn_reaction.callback = self._on_set_reaction
+
+        btn_back = ui.Button(label="Back", style=discord.ButtonStyle.secondary)
+        btn_back.callback = self._on_back
+
+        container = build_card_container(
+            title="⏱️ Cooldown Settings",
+            body=(
+                f"**Text Cooldown:** {text_cd}s\n"
+                f"**Reaction Cooldown:** {reaction_cd}s"
+            ),
+            footer=f"{getattr(guild, 'name', 'Server')} • Adjust message and reaction XP cooldowns.",
+            accent_color=COLOR_INFO,
+            thumbnail_url=guild_icon_url(guild),
+            rows=[ui.ActionRow(btn_text, btn_reaction, btn_back)],
+        )
+        self.add_item(container)
+
+    async def _on_set_text(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
             CooldownModal(
                 self.bot,
@@ -99,15 +130,11 @@ class CooldownSettingsView(AdminConfigView):
                 self.config,
                 self.invoker_id,
                 title="Text Cooldown",
+                source_view=self,
             )
         )
 
-    @discord.ui.button(label="Set Reaction Cooldown", style=discord.ButtonStyle.primary, row=0)
-    async def btn_reaction_cd(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
+    async def _on_set_reaction(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
             CooldownModal(
                 self.bot,
@@ -116,33 +143,14 @@ class CooldownSettingsView(AdminConfigView):
                 self.config,
                 self.invoker_id,
                 title="Reaction Cooldown",
+                source_view=self,
             )
         )
 
-    @discord.ui.button(label="Set VC Cooldown", style=discord.ButtonStyle.primary, row=0)
-    async def btn_vc_cd(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        await interaction.response.send_modal(
-            CooldownModal(
-                self.bot,
-                "vc",
-                self.guild,
-                self.config,
-                self.invoker_id,
-                title="VC Cooldown",
-            )
-        )
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        from cogs.level_system._bot_config.main_menu import DashboardView
 
-    @discord.ui.button(label="Back to Main Menu", style=discord.ButtonStyle.secondary, row=1)
-    async def btn_back(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        await interaction.response.edit_message(
-            content="🔓 Welcome to the S.I.L.K. Level System Dashboard.",
-            view=self.parent_view,
+        await self.swap_view(
+            interaction,
+            DashboardView(self.bot, self.guild, self.config, self.invoker_id),
         )

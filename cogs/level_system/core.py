@@ -133,7 +133,11 @@ class LevelSystemCore(commands.Cog):
         thread_id = config.get("level_up_thread_id")
         if thread_id:
             thread = guild.get_thread(thread_id)
-            if thread is not None:
+            if (
+                thread is not None
+                and not getattr(thread, "archived", False)
+                and not getattr(thread, "locked", False)
+            ):
                 return thread
 
         channel_id = config.get("level_up_channel")
@@ -181,7 +185,13 @@ class LevelSystemCore(commands.Cog):
         if target_channel is not None:
             image_bytes = None
             try:
-                rank_pos = await database.get_user_rank(self.bot, guild.id, member.id, sort_by_vc=False)
+                rank_pos = await database.get_user_rank(
+                    self.bot,
+                    guild.id,
+                    member.id,
+                    sort_by_vc=False,
+                    score=current_xp,
+                )
                 if rank_pos is not None:
                     next_level_xp = xp_for_level(new_level + 1)
                     avatar_asset = member.display_avatar.replace(size=512, static_format="png")
@@ -238,6 +248,10 @@ class LevelSystemCore(commands.Cog):
                 highest_earned_role_id = role_id
 
         if highest_earned_role_id is not None:
+            bot_member = guild.me
+            if bot_member is None or not bot_member.guild_permissions.manage_roles:
+                return
+
             roles_to_add = []
             roles_to_remove = []
             seen_add = set()
@@ -245,6 +259,8 @@ class LevelSystemCore(commands.Cog):
             for _, role_id in parsed_rewards:
                 role = guild.get_role(role_id)
                 if not role:
+                    continue
+                if role.is_default() or role.managed or role >= bot_member.top_role:
                     continue
                 if role_id == highest_earned_role_id:
                     if role not in member.roles and role.id not in seen_add:
