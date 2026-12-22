@@ -1,5 +1,9 @@
 import io
+from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
+from cogs.level_system._utils.math import xp_for_level
+
+_ROOT = Path(__file__).resolve().parents[3]
 
 # ==========================================
 # --- MEMORY CACHING (SPEED OPTIMIZATION) ---
@@ -7,7 +11,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 # 1. Cache the banner into RAM on startup
 try:
-    BASE_BANNER = Image.open("banner.png").convert("RGBA")
+    with Image.open(_ROOT / "banner.png") as img:
+        BASE_BANNER = img.convert("RGBA")
 except FileNotFoundError:
     BASE_BANNER = Image.new("RGBA", (1800, 600), (30, 33, 36, 255))
 
@@ -17,14 +22,14 @@ FONTS = {}
 def get_cached_font(size, bold=False):
     font_name = "Roboto-Bold.ttf" if bold else "Roboto.ttf"
     key = f"{font_name}_{size}"
-    
+
     # If we haven't loaded this font size yet, read from disk and cache it
     if key not in FONTS:
         try:
-            FONTS[key] = ImageFont.truetype(font_name, size)
+            FONTS[key] = ImageFont.truetype(str(_ROOT / font_name), size)
         except IOError:
             FONTS[key] = ImageFont.load_default()
-            
+
     return FONTS[key]
 
 # ==========================================
@@ -72,9 +77,7 @@ def generate_rank_card(user_name: str, avatar_bytes: bytes, level: int, current_
     )
 
     # Calculate XP math
-    prev_level_xp = 0
-    for l in range(level):
-        prev_level_xp += 5 * (l**2) + 50 * l + 100
+    prev_level_xp = xp_for_level(level)
 
     xp_in_level = max(0, current_xp - prev_level_xp)
     xp_required_for_level = next_level_xp - prev_level_xp
@@ -117,4 +120,3 @@ def generate_rank_card(user_name: str, avatar_bytes: bytes, level: int, current_
     background.save(final_buffer, format="WEBP", quality=90)
     final_buffer.seek(0)
     return final_buffer
-    
