@@ -1,3 +1,5 @@
+import re
+
 import discord
 from discord import app_commands
 
@@ -10,6 +12,19 @@ from cogs.moderation._utils.helpers import (
     invalidate_ban_cache,
 )
 from cogs.moderation._utils.ui import COLOR_UNBAN, ModActionCard
+
+_USER_ID_RE = re.compile(r"^(?:<@!?(\d+)>|(\d+))$")
+_MAX_SNOWFLAKE = (1 << 64) - 1
+
+
+def _parse_user_id(raw: str) -> int | None:
+    match = _USER_ID_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    user_int = int(match.group(1) or match.group(2))
+    if not (0 < user_int <= _MAX_SNOWFLAKE):
+        return None
+    return user_int
 
 
 class Unban(ModCog):
@@ -29,11 +44,8 @@ class Unban(ModCog):
         reason: str | None = None,
         silent: bool = False,
     ) -> None:
-        try:
-            user_int = int(user_id.strip())
-            if user_int <= 0:
-                raise ValueError
-        except ValueError:
+        user_int = _parse_user_id(user_id)
+        if user_int is None:
             await interaction.response.send_message(
                 embed=discord.Embed(
                     description="❌ Invalid User ID format.",
@@ -120,9 +132,9 @@ class Unban(ModCog):
             return []
         try:
             bans = await get_cached_bans(interaction.guild)
-        except discord.HTTPException:
+        except (discord.Forbidden, discord.HTTPException):
             return []
-        query = current.lower()
+        query = current.strip().lower()
         return [
             app_commands.Choice(name=label[:100], value=str(uid))
             for uid, label in bans

@@ -43,6 +43,13 @@ class Timeout(ModCog):
         if not await check_hierarchy(interaction, user):
             return
 
+        if bool(getattr(getattr(user, "guild_permissions", None), "administrator", False)):
+            await interaction.response.send_message(
+                embed=_error_embed("⛔ Administrators cannot be timed out on Discord."),
+                ephemeral=True,
+            )
+            return
+
         delta = parse_duration(duration)
         if delta is None:
             await interaction.response.send_message(
@@ -65,7 +72,9 @@ class Timeout(ModCog):
             await user.timeout(delta, reason=audit_reason(interaction.user, reason))
         except discord.Forbidden:
             await interaction.followup.send(
-                embed=_error_embed("⛔ I do not have permission to time out this user."),
+                embed=_error_embed(
+                    "⛔ I cannot time out this user (they may be an Administrator or I may be missing `Moderate Members`)."
+                ),
                 ephemeral=True,
             )
             return
@@ -153,6 +162,7 @@ class Timeout(ModCog):
             moderator_id=interaction.user.id,
             undo_label="Undo (Remove Timeout)",
             undo_emoji=e(emojis, "mod_undo", "↩️"),
+            undo_permission="moderate_members",
             undo_callback=_undo_timeout,
         )
         card.message = await interaction.followup.send(view=card, wait=True)
@@ -176,11 +186,8 @@ class Timeout(ModCog):
         if not await check_hierarchy(interaction, user):
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=silent)
-        emojis = await get_emojis(self.bot)
-
         if not user.is_timed_out():
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 embed=discord.Embed(
                     description=f"ℹ️ {user.mention} is not currently timed out.",
                     color=discord.Color(COLOR_INFO),
@@ -188,6 +195,9 @@ class Timeout(ModCog):
                 ephemeral=True,
             )
             return
+
+        await interaction.response.defer(thinking=True, ephemeral=silent)
+        emojis = await get_emojis(self.bot)
 
         guild = interaction.guild
         display_reason = reason or "No reason provided"

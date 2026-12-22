@@ -8,20 +8,25 @@ Suggested emoji keys:
 
 import asyncio
 import logging
+import time
 
 import aiohttp
 import discord
 
 logger = logging.getLogger(__name__)
 
+_FAILURE_COOLDOWN = 60.0
 _cache: dict[str, str] | None = None
+_retry_after: float = 0.0
 _lock: asyncio.Lock | None = None
 
 
 async def get_emojis(bot) -> dict[str, str]:
-    global _cache, _lock
+    global _cache, _retry_after, _lock
     if _cache is not None:
         return _cache
+    if time.monotonic() < _retry_after:
+        return {}
 
     if _lock is None:
         _lock = asyncio.Lock()
@@ -29,15 +34,18 @@ async def get_emojis(bot) -> dict[str, str]:
     async with _lock:
         if _cache is not None:
             return _cache
+        if time.monotonic() < _retry_after:
+            return {}
 
         try:
             emojis = await bot.fetch_application_emojis()
             _cache = {emoji.name: str(emoji) for emoji in emojis}
-        except (discord.HTTPException, AttributeError, aiohttp.ClientError, OSError) as exc:
+            _retry_after = 0.0
+            return _cache
+        except (discord.HTTPException, discord.ClientException, AttributeError, aiohttp.ClientError, OSError) as exc:
             logger.warning("Failed to fetch application emojis: %s", exc)
-            _cache = {}
-
-        return _cache
+            _retry_after = time.monotonic() + _FAILURE_COOLDOWN
+            return {}
 
 
 def e(cache: dict[str, str] | None, name: str, fallback: str = "") -> str:

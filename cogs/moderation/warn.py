@@ -168,6 +168,7 @@ class Warn(ModCog):
             moderator_id=interaction.user.id,
             undo_label="Undo (Remove Warning)",
             undo_emoji=e(emojis, "mod_undo", "↩️"),
+            undo_permission="moderate_members",
             undo_callback=_undo_warn,
         )
         card.message = await interaction.followup.send(view=card, wait=True)

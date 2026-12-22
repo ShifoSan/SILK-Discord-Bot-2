@@ -25,6 +25,16 @@ class Slowmode(ModCog):
         reason: str | None = None,
         silent: bool = False,
     ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    description="⛔ This command can only be used in a server.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+
         channel = interaction.channel
         if channel is None or not hasattr(channel, "edit"):
             await interaction.response.send_message(

@@ -72,6 +72,16 @@ class Purge(ModCog):
             )
             return
 
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    description="⛔ This command can only be used in a server.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+
         channel = interaction.channel
         if channel is None or not hasattr(channel, "purge"):
             await interaction.response.send_message(
@@ -87,10 +97,12 @@ class Purge(ModCog):
         emojis = await get_emojis(self.bot)
 
         matched = 0
-        contains_lower = contains.lower() if contains is not None else None
+        contains_lower = contains.lower() if contains else None
 
         def check(m: discord.Message) -> bool:
             nonlocal matched
+            if m.id >= interaction.id:
+                return False
             if matched >= amount:
                 return False
             if ignore_pinned and m.pinned:
@@ -110,15 +122,16 @@ class Purge(ModCog):
             matched += 1
             return True
 
-        filters_active = any((user, role, only_users, only_bots, has_link, contains is not None))
-        scan_limit = min(amount * 5, 300) if filters_active else amount
+        filters_active = any((user, role, only_users, only_bots, has_link, contains_lower is not None))
+        scan_limit = min(amount * 5, 300) if (filters_active or ignore_pinned) else amount
         cutoff = discord.utils.utcnow() - timedelta(days=13, hours=23)
 
         try:
-            # Explicitly set oldest_first=False so discord.py scans newest-first even with `after`.
+            # Start strictly before the command and keep oldest_first=False so discord.py scans newest-first even with `after`.
             deleted = await channel.purge(
                 limit=scan_limit,
                 check=check,
+                before=discord.Object(id=interaction.id),
                 after=cutoff,
                 oldest_first=False,
                 reason=audit_reason(interaction.user, f"Purge up to {amount} message(s)"),
@@ -172,7 +185,7 @@ class Purge(ModCog):
         if not silent and msg is not None:
             try:
                 await msg.delete(delay=5)
-            except (discord.NotFound, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
 

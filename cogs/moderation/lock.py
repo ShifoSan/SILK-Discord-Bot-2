@@ -33,6 +33,17 @@ class Lock(ModCog):
         reason: str | None = None,
         silent: bool = False,
     ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    description="⛔ This command can only be used in a server.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+
         target_channel = channel or interaction.channel
         if not isinstance(target_channel, discord.TextChannel):
             await interaction.response.send_message(
@@ -44,16 +55,12 @@ class Lock(ModCog):
             )
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=silent)
-        emojis = await get_emojis(self.bot)
-        lock_icon = e(emojis, "mod_lock", "🔒")
-        reason_icon = e(emojis, "ui_reason", "📝")
-        guild = interaction.guild
         default_role = guild.default_role
-
         overwrite = target_channel.overwrites_for(default_role)
         if overwrite.send_messages is False:
-            await interaction.followup.send(
+            emojis = await get_emojis(self.bot)
+            lock_icon = e(emojis, "mod_lock", "🔒")
+            await interaction.response.send_message(
                 embed=discord.Embed(
                     description=f"{lock_icon} {target_channel.mention} is already locked.",
                     color=discord.Color.orange(),
@@ -61,6 +68,11 @@ class Lock(ModCog):
                 ephemeral=True,
             )
             return
+
+        await interaction.response.defer(thinking=True, ephemeral=silent)
+        emojis = await get_emojis(self.bot)
+        lock_icon = e(emojis, "mod_lock", "🔒")
+        reason_icon = e(emojis, "ui_reason", "📝")
 
         saved = await save_lock_overwrite(
             self.bot,
@@ -141,6 +153,17 @@ class Lock(ModCog):
         reason: str | None = None,
         silent: bool = False,
     ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    description="⛔ This command can only be used in a server.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+
         target_channel = channel or interaction.channel
         if not isinstance(target_channel, discord.TextChannel):
             await interaction.response.send_message(

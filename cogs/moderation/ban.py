@@ -189,6 +189,7 @@ class Ban(ModCog):
             moderator_id=interaction.user.id,
             undo_label="Undo (Unban)",
             undo_emoji=e(emojis, "mod_undo", "↩️"),
+            undo_permission="ban_members",
             undo_callback=undo_callback,
         )
         msg = await interaction.followup.send(view=card, wait=True)
