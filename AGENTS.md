@@ -82,22 +82,40 @@ S.I.L.K. is a modular Discord bot written in Python using discord.py. It is curr
    * Dependencies/Configs: None.
 
 6. **Moderation Module (Phase 6)**
-   * Primary Role: Standard server management and discipline tools.
+   * Primary Role: Standard server management and discipline tools with Components V2 action cards, application emoji support, and optional MongoDB case tracking.
    * Files Included:
      * `cogs/moderation/kick.py`: Cog for `/kick`.
-     * `cogs/moderation/ban.py`: Cog for `/ban`.
-     * `cogs/moderation/unban.py`: Cog for `/unban`.
-     * `cogs/moderation/purge.py`: Cog for `/purge` (keeps its nested `check` filter local).
+     * `cogs/moderation/ban.py`: Cog for `/ban` (supports hackbans, `delete_messages`, `softban`, and inline Undo).
+     * `cogs/moderation/unban.py`: Cog for `/unban` (`fetch_ban` validation and TTL-cached autocomplete).
+     * `cogs/moderation/purge.py`: Cog for `/purge` (keeps its nested filter logic local).
      * `cogs/moderation/slowmode.py`: Cog for `/slowmode`.
-     * `cogs/moderation/_utils/helpers.py`: Shared `check_hierarchy` helper (skipped by the loader because `_utils` starts with `_`).
-   * Core Logic & Features: Shared `check_hierarchy` helper enforces Discord role hierarchies and prevents standard users/bot from punishing those with higher roles. Captures `discord.Forbidden` to provide clean errors. Added five new optional filters to the `/purge` command (`user`, `role`, `only_users`, `only_bots`, `has_link`). It validates these arguments (like mutually exclusive bot/user flags) and uses `channel.purge` with a targeted check function.
+     * `cogs/moderation/timeout.py`: Cog for `/timeout` (with inline Undo) and `/untimeout`.
+     * `cogs/moderation/warn.py`: Cog for `/warn`, `/warnings`, and `/delwarn` (MongoDB-backed).
+     * `cogs/moderation/lock.py`: Cog for `/lock` and `/unlock` (persists exact `@everyone` overwrite state).
+     * `cogs/moderation/_utils/` (skipped by the loader because `_utils` starts with `_`):
+       * `base.py`: `ModCog(commands.Cog)` base class with unified `cog_app_command_error` (unwraps `CommandInvokeError`, sends ephemeral red embeds for `MissingPermissions`, `BotMissingPermissions`, `CommandOnCooldown`, and generic error messages while logging tracebacks; respects `is_done()` and guards `NotFound`/`HTTPException`).
+       * `emojis.py`: Lazy-locked one-time `fetch_application_emojis()` cache (caches `{}` on failure) exposing `get_emojis(bot)` and `e(cache, name, fallback="")`. Emoji keys: `mod_ban`, `mod_kick`, `mod_unban`, `mod_timeout`, `mod_warn`, `mod_purge`, `mod_slowmode`, `mod_lock`, `mod_unlock`, `mod_undo`, `ui_shield`, `ui_reason`, `ui_dm_ok`, `ui_dm_fail`.
+       * `db.py`: Async MongoDB layer on `silk_bot` using `mod_cases`, `mod_counters`, and `mod_lock_states`. Lazily ensures compound index `(guild_id, user_id)` and unique `(guild_id, case_id)` on `mod_cases`, allocates atomic per-guild sequential `case_id` values via `find_one_and_update` upsert on `mod_counters`, exposes `is_db_available`, `ensure_indexes`, `log_case`, `get_warnings`, `get_case`, `delete_case`, `save_lock_overwrite`, and `pop_lock_overwrite`, and degrades gracefully when `mongo_client` is `None` or on `PyMongoError`.
+       * `helpers.py`: `check_hierarchy` (enforces guild/self/bot/owner blocks, owner invoker exemption, and distinct user vs. bot role hierarchy checks), `audit_reason` (`[mod (id)] reason`, capped at 512 chars), `parse_duration` (strict ASCII `s`/`m`/`h`/`d`/`w` segments up to `28d`), `try_dm_user` (2s timeout), and 60s monotonic TTL ban-list cache (`get_cached_bans`, `invalidate_ban_cache`).
+       * `ui.py`: Components V2 `ModActionCard(ui.LayoutView)` with accent colors (`COLOR_BAN`, `COLOR_WARN`, `COLOR_UNBAN`, `COLOR_INFO`), optional thumbnail `ui.Section`, `ui.Separator()`, `-# ...` footer subtext, optional authorized Undo button (`ui.ActionRow`, restricted to invoking moderator or `administrator`), and `on_timeout()` button disabling (`timeout=300.0`).
+   * Core Logic & Features:
+     * Core Protocols: Commands apply `@app_commands.guild_only()`, `@app_commands.default_permissions(...)`, and `@app_commands.checks.has_permissions(...)`; validate pure-RAM arguments before deferring; immediately call `defer(thinking=True, ephemeral=silent)` before REST or DB calls; and never mix `content=`/`embed=` with `LayoutView`.
+     * Purge Filtering: Uses `app_commands.Range[int, 1, 100]`, a compiled URL regex, a `13d23h` `after` cutoff, and an exact match counter capped at `amount` while scanning up to `min(amount * 5, 300)` messages when filtered. Posts a 5s auto-delete banner when not `silent`.
+     * Ban & Lock Handling: `/ban` supports non-member user IDs (hackbans), `delete_messages` choices (`0`, `3600`, `86400`, `604800`), `softban`, and an inline Undo (Unban) button when not softban. `/lock` and `/unlock` save and restore the exact `send_messages` overwrite (`True`, `False`, or `None`) for `guild.default_role`.
    * Commands:
-     * `/kick [user] [reason]`
-     * `/ban [user] [reason]`
-     * `/unban [user_id]` (Attempts to fetch user for display, falls back to ID)
-     * `/purge [amount] [user] [role] [only_users] [only_bots] [has_link]`
-     * `/slowmode [seconds]`
-   * Dependencies/Configs: None.
+     * `/kick [user] [reason] [silent]`
+     * `/ban [user] [reason] [delete_messages] [softban] [silent]`
+     * `/unban [user_id] [reason] [silent]`
+     * `/purge [amount] [user] [role] [only_users] [only_bots] [has_link] [contains] [ignore_pinned] [silent]`
+     * `/slowmode [seconds] [reason] [silent]` (`Range[0, 21600]`)
+     * `/timeout [user] [duration] [reason] [silent]` (inline Undo button)
+     * `/untimeout [user] [reason] [silent]`
+     * `/warn [user] [reason] [silent]` (MongoDB-backed Components V2 output)
+     * `/warnings [user]` (MongoDB-backed Components V2 output)
+     * `/delwarn [case_id]` (MongoDB-backed Components V2 output)
+     * `/lock [channel] [reason] [silent]`
+     * `/unlock [channel] [reason] [silent]`
+   * Dependencies/Configs: `motor`, `pymongo` (via `bot.mongo_client` / `MONGO_URI`; optional graceful fallback for non-warn commands).
 
 7. **Architect Module (Phase 7) (SUSPENDED until further notice⚠️)**
    * Primary Role: "Natural Language to Infrastructure" engine using AI.
