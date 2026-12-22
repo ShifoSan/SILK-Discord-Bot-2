@@ -84,8 +84,13 @@ S.I.L.K. is a modular Discord bot written in Python using discord.py. It is curr
 6. **Moderation Module (Phase 6)**
    * Primary Role: Standard server management and discipline tools.
    * Files Included:
-     * `cogs/moderation.py`: Cog encapsulating kick, ban, purge, and slowmode logic.
-   * Core Logic & Features: Contains `check_hierarchy` to enforce Discord role hierarchies and prevent standard users/bot from punishing those with higher roles. Captures `discord.Forbidden` to provide clean errors. Added five new optional filters to the `/purge` command (`user`, `role`, `only_users`, `only_bots`, `has_link`). It validates these arguments (like mutually exclusive bot/user flags) and uses `channel.purge` with a targeted check function.
+     * `cogs/moderation/kick.py`: Cog for `/kick`.
+     * `cogs/moderation/ban.py`: Cog for `/ban`.
+     * `cogs/moderation/unban.py`: Cog for `/unban`.
+     * `cogs/moderation/purge.py`: Cog for `/purge` (keeps its nested `check` filter local).
+     * `cogs/moderation/slowmode.py`: Cog for `/slowmode`.
+     * `cogs/moderation/_utils/helpers.py`: Shared `check_hierarchy` helper (skipped by the loader because `_utils` starts with `_`).
+   * Core Logic & Features: Shared `check_hierarchy` helper enforces Discord role hierarchies and prevents standard users/bot from punishing those with higher roles. Captures `discord.Forbidden` to provide clean errors. Added five new optional filters to the `/purge` command (`user`, `role`, `only_users`, `only_bots`, `has_link`). It validates these arguments (like mutually exclusive bot/user flags) and uses `channel.purge` with a targeted check function.
    * Commands:
      * `/kick [user] [reason]`
      * `/ban [user] [reason]`
