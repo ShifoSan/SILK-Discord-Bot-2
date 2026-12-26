@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+value_list_backup.json
+__pycache__/
+*.pyc
+.venv/

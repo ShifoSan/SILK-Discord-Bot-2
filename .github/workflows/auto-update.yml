@@ -1,0 +1,72 @@
+name: Auto-Update Value List
+
+on:
+  schedule:
+    # Poll every 30 minutes. auto-update.py skips writing to silk_bot.value_list
+    # unless /changes (value_history / meta.updated / payload hash) updated or >= 24h passed.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force a full sync even if change detection shows no updates"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Preview planned changes without writing to MongoDB"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-update-value-list
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync AoT Revolution Value List
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-updater.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-updater.txt
+
+      - name: Run auto-update.py
+        shell: bash
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          INPUT_FORCE: ${{ github.event.inputs.force || 'false' }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${MONGO_URI:-}" ]; then
+            echo "::error::Missing required repository secret MONGO_URI. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          args=()
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            args+=(--force)
+          fi
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+
+          python auto-update.py "${args[@]+"${args[@]}"}"
