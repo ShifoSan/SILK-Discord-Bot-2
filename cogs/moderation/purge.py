@@ -83,7 +83,7 @@ class Purge(ModCog):
             return
 
         channel = interaction.channel
-        if channel is None or not hasattr(channel, "purge"):
+        if channel is None or not hasattr(channel, "history") or not hasattr(channel, "delete_messages"):
             await interaction.response.send_message(
                 embed=discord.Embed(
                     description="⛔ This command cannot be used in this channel.",
@@ -94,48 +94,76 @@ class Purge(ModCog):
             return
 
         await interaction.response.defer(thinking=True, ephemeral=silent)
-        emojis = await get_emojis(self.bot)
+        try:
+            orig_msg = await interaction.original_response()
+        except (discord.NotFound, discord.HTTPException) as exc:
+            try:
+                await interaction.followup.send(
+                    embed=discord.Embed(
+                        description=f"⚠️ Could not verify the command response message; purge aborted: {exc}",
+                        color=discord.Color.red(),
+                    ),
+                    ephemeral=True,
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return
 
-        matched = 0
+        orig_msg_id = orig_msg.id
+        bot_id = self.bot.user.id if self.bot.user is not None else None
+        allow_self_bot = only_bots or (user is not None and bot_id is not None and user.id == bot_id)
+
         contains_lower = contains.lower() if contains else None
-
-        def check(m: discord.Message) -> bool:
-            nonlocal matched
-            if m.id >= interaction.id:
-                return False
-            if matched >= amount:
-                return False
-            if ignore_pinned and m.pinned:
-                return False
-            if user and m.author.id != user.id:
-                return False
-            if role and (not isinstance(m.author, discord.Member) or role not in m.author.roles):
-                return False
-            if only_users and m.author.bot:
-                return False
-            if only_bots and not m.author.bot:
-                return False
-            if has_link and not URL_RE.search(m.content):
-                return False
-            if contains_lower is not None and contains_lower not in m.content.lower():
-                return False
-            matched += 1
-            return True
-
         filters_active = any((user, role, only_users, only_bots, has_link, contains_lower is not None))
-        scan_limit = min(amount * 5, 300) if (filters_active or ignore_pinned) else amount
+        scan_limit = min(amount * 5, 300)
         cutoff = discord.utils.utcnow() - timedelta(days=13, hours=23)
+        to_delete: list[discord.Message] = []
 
         try:
-            # Start strictly before the command and keep oldest_first=False so discord.py scans newest-first even with `after`.
-            deleted = await channel.purge(
+            # Avoid mixing `before` and `after` in the history request; stop at `cutoff` or `amount` matches.
+            async for m in channel.history(
                 limit=scan_limit,
-                check=check,
                 before=discord.Object(id=interaction.id),
-                after=cutoff,
                 oldest_first=False,
-                reason=audit_reason(interaction.user, f"Purge up to {amount} message(s)"),
-            )
+            ):
+                if m.created_at < cutoff:
+                    break
+                if m.id == orig_msg_id or m.id >= interaction.id:
+                    continue
+                interaction_meta = m.interaction_metadata
+                if interaction_meta is not None and interaction_meta.id == interaction.id:
+                    continue
+                if bot_id is not None and not allow_self_bot and m.author.id == bot_id:
+                    continue
+                if ignore_pinned and m.pinned:
+                    continue
+                if user and m.author.id != user.id:
+                    continue
+                if role and (not isinstance(m.author, discord.Member) or role not in m.author.roles):
+                    continue
+                if only_users and m.author.bot:
+                    continue
+                if only_bots and not m.author.bot:
+                    continue
+                if has_link and not URL_RE.search(m.content):
+                    continue
+                if contains_lower is not None and contains_lower not in m.content.lower():
+                    continue
+                to_delete.append(m)
+                if len(to_delete) >= amount:
+                    break
+
+            deleted_count = len(to_delete)
+            if deleted_count == 1:
+                try:
+                    await to_delete[0].delete()
+                except discord.NotFound:
+                    deleted_count = 0
+            elif deleted_count >= 2:
+                await channel.delete_messages(
+                    to_delete,
+                    reason=audit_reason(interaction.user, f"Purge up to {amount} message(s)"),
+                )
         except discord.Forbidden:
             await interaction.followup.send(
                 embed=discord.Embed(
@@ -155,23 +183,26 @@ class Purge(ModCog):
             )
             return
 
-        log_reason = f"Purged {len(deleted)} message(s) in #{channel}"
         guild = interaction.guild
-        case_id = await log_case(
-            self.bot,
-            guild.id,
-            action="purge",
-            target_id=channel.id,
-            mod_id=interaction.user.id,
-            reason=log_reason,
-        )
+        case_id: int | None = None
+        if deleted_count > 0:
+            log_reason = f"Purged {deleted_count} message(s) in #{channel}"
+            case_id = await log_case(
+                self.bot,
+                guild.id,
+                action="purge",
+                target_id=channel.id,
+                mod_id=interaction.user.id,
+                reason=log_reason,
+            )
 
+        emojis = await get_emojis(self.bot)
         purge_icon = e(emojis, "mod_purge", "🧹")
         guild_icon = guild.icon.url if guild and guild.icon else None
         card = ModActionCard(
             title=f"{purge_icon} Messages Purged",
             description=(
-                f"Deleted **{len(deleted)}** message(s) in {channel.mention}.\n"
+                f"Deleted **{deleted_count}** message(s) in {channel.mention}.\n"
                 f"**Moderator:** {interaction.user.mention}"
             ),
             accent_color=COLOR_INFO,
