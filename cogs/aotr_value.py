@@ -2,6 +2,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import difflib
+import math
+import re
 
 class AoTRValue(commands.Cog):
     def __init__(self, bot):
@@ -22,25 +24,68 @@ class AoTRValue(commands.Cog):
 
     # --- Structural Formatting Helpers ---
     def format_val(self, val, is_float=False):
-        """Mechanically formats database integers into clean strings."""
-        if val is None:
+        """Mechanically formats database numbers and Min/Max ranges into clean strings."""
+        if val is None or isinstance(val, bool):
             return "N/A / O/C"
-        
+
         # Handle ranges (like Artifact Taxes having Min/Max keys)
         if isinstance(val, dict) and "Min" in val and "Max" in val:
-            return f"{val['Min']:,} - {val['Max']:,}"
-            
-        # Handle fractional strings securely (like 0.3 viz)
-        if is_float:
-            return f"{float(val):,.3f}".rstrip('0').rstrip('.')
-            
-        return f"{int(val):,}"
+            min_val = val.get("Min")
+            max_val = val.get("Max")
+            if min_val is None and max_val is None:
+                return "N/A / O/C"
+            if min_val is None:
+                return self.format_val(max_val, is_float=is_float)
+            if max_val is None:
+                return self.format_val(min_val, is_float=is_float)
+            return f"{self.format_val(min_val, is_float=is_float)} - {self.format_val(max_val, is_float=is_float)}"
+
+        # Preserve integer formatting without float precision loss
+        if isinstance(val, int) and not is_float:
+            return f"{val:,}"
+
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return "N/A / O/C"
+
+        if not math.isfinite(fval):
+            return "N/A / O/C"
+        if fval == 0:
+            return "0"
+
+        # Handle fractional strings securely (like 0.3 viz) without truncating floats
+        if is_float or not fval.is_integer():
+            return f"{fval:,.3f}".rstrip("0").rstrip(".") or "0"
+
+        return f"{int(fval):,}"
 
     def get_lvl(self, data_field, level_key):
         """Safely tunnels into multi-tier perk objects."""
         if isinstance(data_field, dict):
             return data_field.get(level_key)
         return None
+
+    def sanitize_inline_code(self, value) -> str:
+        """Prevents mention pings and backtick breaks inside inline code spans."""
+        return discord.utils.escape_mentions(str(value)).replace("`", "")
+
+    def select_best_match(self, query: str, candidates: list[dict]) -> dict | None:
+        """Case-insensitive exact-first match with difflib tie-breaking."""
+        valid = [doc for doc in candidates if isinstance(doc.get("Item"), str) and doc["Item"].strip()]
+        if not valid:
+            return None
+
+        query_lower = query.strip().lower()
+        for doc in valid:
+            if doc["Item"].strip().lower() == query_lower:
+                return doc
+
+        candidate_lower = [doc["Item"].strip().lower() for doc in valid]
+        best_matches = difflib.get_close_matches(query_lower, candidate_lower, n=1, cutoff=0.0)
+        if not best_matches:
+            return valid[0]
+        return valid[candidate_lower.index(best_matches[0])]
 
     @app_commands.command(name="value", description="Look up the official AoTR value and statistics for an item.")
     @app_commands.describe(item="The exact or partial name of the item to lookup")
@@ -53,7 +98,17 @@ class AoTRValue(commands.Cog):
     async def execute_value_lookup(self, destination, user, guild, item: str):
         """Core visual constructor rendering system assets down to target channels."""
         if self.collection is None:
-            return await destination.send("❌ System configuration missing (MongoDB URI).")
+            return await destination.send(
+                "❌ System configuration missing (MongoDB URI).",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        query = item.strip()
+        if not query:
+            return await destination.send(
+                "❌ Please provide an item name to look up.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         try:
             # 1. Zero-API Atlas Search Pipeline (Fuzzy Match Filter)
@@ -62,7 +117,7 @@ class AoTRValue(commands.Cog):
                     "$search": {
                         "index": "default",
                         "text": {
-                            "query": item,
+                            "query": query,
                             "path": "Item",
                             "fuzzy": {
                                 "maxEdits": 2,
@@ -77,23 +132,34 @@ class AoTRValue(commands.Cog):
             cursor = self.collection.aggregate(pipeline)
             search_results = await cursor.to_list(length=5)
 
+            # 2. Fallback: Case-insensitive substring lookup (guards against index lag,
+            #    prefixLength misses, or tokenization mismatches)
             if not search_results:
-                return await destination.send(f"❌ I searched the active index, but couldn't resolve any assets matching `{item}`.")
+                pattern = re.escape(query)
+                cursor = self.collection.find(
+                    {"Item": {"$regex": pattern, "$options": "i"}}
+                ).limit(25)
+                search_results = await cursor.to_list(length=25)
 
-            # 2. Python Tie-Breaker Logic (Levenshtein Distance over the top 5 candidates)
-            candidate_names = [doc["Item"] for doc in search_results]
-            best_matches = difflib.get_close_matches(item, candidate_names, n=1, cutoff=0.0)
-            best_match_name = best_matches[0]
-            
-            # 3. Extract the Winning Database Object
-            data = next(doc for doc in search_results if doc["Item"] == best_match_name)
+            # 3. Extract the Winning Database Object (case-insensitive exact-first tie-breaker)
+            data = self.select_best_match(query, search_results)
+            if data is None:
+                safe_query = self.sanitize_inline_code(query)
+                return await destination.send(
+                    f"❌ I searched the active index, but couldn't resolve any assets matching `{safe_query}`.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
 
             # --- Extract Core Properties ---
             name = data.get("Item", "Unknown Item")
             rarity = data.get("Rarity") or "Unknown"
-            demand = data.get("Demand") or "N/A"
+            raw_demand = data.get("Demand")
+            demand = raw_demand if raw_demand is not None else "N/A"
             rate = data.get("Rate Of Change") or "Unknown"
-            is_perk = data.get("Category") == "Perks"
+            is_perk = any(
+                isinstance(data.get(k), dict) and ("Lvl_0" in data[k] or "Lvl_10" in data[k])
+                for k in ("Value_Key", "Value_Scroll", "Value_Viz", "Tax_Gold", "Tax_Gem")
+            )
 
             # Process Rate Changes for Component Board Coloring
             rate_lower = str(rate).lower()
@@ -223,12 +289,16 @@ class AoTRValue(commands.Cog):
             view.add_item(container)
 
             # Dispatch transaction
-            await destination.send(view=view)
+            await destination.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
         except discord.NotFound:
             pass 
         except Exception as e:
-            await destination.send(f"An error occurred during mechanical lookup: {str(e)}")
+            safe_error = discord.utils.escape_mentions(str(e))
+            await destination.send(
+                f"An error occurred during mechanical lookup: {safe_error}",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
 async def setup(bot):
     await bot.add_cog(AoTRValue(bot))

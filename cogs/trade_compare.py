@@ -230,7 +230,21 @@ class TradeCompare(commands.Cog):
             cursor = self.collection.aggregate(pipeline)
             search_results = await cursor.to_list(length=5)
 
+            # Fallback: Case-insensitive substring lookup (guards against missing/lagging
+            # Atlas Search index, prefixLength misses, or tokenization mismatches)
             if not search_results:
+                pattern = re.escape(search_query)
+                cursor = self.collection.find(
+                    {"Item": {"$regex": pattern, "$options": "i"}}
+                ).limit(25)
+                search_results = await cursor.to_list(length=25)
+
+            # Step 4: Case-insensitive exact-first match with difflib tie-breaking
+            valid_candidates = [
+                doc for doc in search_results
+                if isinstance(doc.get("Item"), str) and doc["Item"].strip()
+            ]
+            if not valid_candidates:
                 return {
                     "display_name": raw_item_query,
                     "keys": 0,
@@ -241,12 +255,15 @@ class TradeCompare(commands.Cog):
                     "error": "not_found",
                 }
 
-            # Step 4: Python String Tie-Breaker Match over candidates
-            candidate_names = [doc["Item"] for doc in search_results]
-            best_matches = difflib.get_close_matches(search_query, candidate_names, n=1, cutoff=0.0)
-            best_match_name = best_matches[0]
-
-            data = next(doc for doc in search_results if doc["Item"] == best_match_name)
+            query_lower = search_query.lower()
+            data = next(
+                (doc for doc in valid_candidates if doc["Item"].strip().lower() == query_lower),
+                None,
+            )
+            if data is None:
+                candidate_lower = [doc["Item"].strip().lower() for doc in valid_candidates]
+                best_matches = difflib.get_close_matches(query_lower, candidate_lower, n=1, cutoff=0.0)
+                data = valid_candidates[candidate_lower.index(best_matches[0])] if best_matches else valid_candidates[0]
 
             # Step 5: Tunnelling and parsing properties programmatically
             final_name = data.get("Item", "Unknown Item")
