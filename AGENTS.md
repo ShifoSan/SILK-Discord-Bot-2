@@ -47,7 +47,10 @@ S.I.L.K. is a modular Discord bot written in Python using discord.py. It is curr
 2. **Brain Module (Phase 1)**
    * Primary Role: Handles AI intelligence, text generation, and creative writing.
    * Files Included:
-     * `cogs/brain.py`: The main Cog containing general AI text commands.
+     * `cogs/brain/roast.py`: Cog for `/roast`.
+     * `cogs/brain/translate.py`: Cog for `/translate`.
+     * `cogs/brain/_utils/` (skipped by the loader because `_utils` starts with `_`):
+       * `client.py`: Shared `MODEL_ID`, `PERSONA`, lazy single-instance `get_client()` helper (reads `GEMINI_API_KEY` and warns once if missing), and `get_response(prompt)` wrapper around `google-genai`.
    * Core Logic & Features: Sends prompts to the GenAI model with manual system prompting to simulate the S.I.L.K. persona. Enforces defer protocols and handles safety filters.
    * Commands: `/roast [user]`, `/translate [language] [text]`.
    * Dependencies/Configs: `google-genai` (New SDK), model `gemma-4-31b-it`. Requires `GEMINI_API_KEY`.
