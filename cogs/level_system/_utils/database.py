@@ -1,15 +1,22 @@
 import asyncio
 import copy
 import logging
+import time
+import weakref
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from cogs.level_system._utils.math import MAX_LEVEL, MAX_XP
+
 DB_NAME = "silk_level_system"
 USERS_COLLECTION = "users"
 CONFIGS_COLLECTION = "guild_configs"
 DB_TIMEOUT = 3.0
+CONFIG_CACHE_TTL = 60.0
+CONFIG_CACHE_MAX_SIZE = 256
 
 DEFAULT_CONFIG: dict = {
     "text_min_xp": 15,
@@ -37,8 +44,90 @@ DEFAULT_USER_FIELDS: dict = {
 
 logger = logging.getLogger(__name__)
 
-_indexes_ready = False
-_index_lock: asyncio.Lock | None = None
+_client_refs: dict[int, weakref.ref | None] = {}
+_indexes_ready_clients: set[int] = set()
+_index_locks: dict[tuple[int, int], asyncio.Lock] = {}
+_config_cache: OrderedDict[tuple[int, int], tuple[float, dict]] = OrderedDict()
+_config_cache_version = 0
+
+
+def _purge_client(client_id: int) -> None:
+    _client_refs.pop(client_id, None)
+    _indexes_ready_clients.discard(client_id)
+    for key in [k for k in _index_locks if k[1] == client_id]:
+        _index_locks.pop(key, None)
+    for key in [k for k in _config_cache if k[0] == client_id]:
+        _config_cache.pop(key, None)
+
+
+def _track_client(client) -> int:
+    client_id = id(client)
+    existing = _client_refs.get(client_id)
+    if existing is not None:
+        if existing() is client:
+            return client_id
+        _purge_client(client_id)
+    elif client_id in _client_refs:
+        return client_id
+
+    try:
+        def _on_gc(dead_ref, cid=client_id) -> None:
+            if _client_refs.get(cid) is dead_ref:
+                _purge_client(cid)
+
+        _client_refs[client_id] = weakref.ref(client, _on_gc)
+    except TypeError:
+        _client_refs[client_id] = None
+    return client_id
+
+
+def invalidate_guild_config_cache(guild_id: int | None = None, *, bot=None) -> None:
+    """Invalidate cached guild configs (all, per-bot, or per-guild)."""
+    global _config_cache_version
+    _config_cache_version += 1
+    if bot is not None:
+        client = getattr(bot, "mongo_client", None)
+        if client is None:
+            return
+        client_id = id(client)
+        if guild_id is None:
+            for key in [k for k in _config_cache if k[0] == client_id]:
+                _config_cache.pop(key, None)
+        else:
+            _config_cache.pop((client_id, guild_id), None)
+        return
+
+    if guild_id is None:
+        _config_cache.clear()
+    else:
+        for key in [k for k in _config_cache if k[1] == guild_id]:
+            _config_cache.pop(key, None)
+
+
+def _get_cached_config(client_id: int, guild_id: int) -> dict | None:
+    key = (client_id, guild_id)
+    entry = _config_cache.get(key)
+    if entry is None:
+        return None
+    expires_at, config = entry
+    if time.monotonic() >= expires_at:
+        _config_cache.pop(key, None)
+        return None
+    _config_cache.move_to_end(key)
+    return copy.deepcopy(config)
+
+
+def _set_cached_config(client_id: int, guild_id: int, config: dict) -> None:
+    key = (client_id, guild_id)
+    now = time.monotonic()
+    if key not in _config_cache and len(_config_cache) >= CONFIG_CACHE_MAX_SIZE:
+        expired = [k for k, (exp, _) in _config_cache.items() if now >= exp]
+        for exp_key in expired:
+            _config_cache.pop(exp_key, None)
+        while len(_config_cache) >= CONFIG_CACHE_MAX_SIZE:
+            _config_cache.popitem(last=False)
+    _config_cache[key] = (now + CONFIG_CACHE_TTL, copy.deepcopy(config))
+    _config_cache.move_to_end(key)
 
 
 def _copy_default_config(guild_id: int) -> dict:
@@ -71,6 +160,24 @@ def _to_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _pipeline_capped_inc_expr(field: str, gain: int) -> dict:
+    """Atomically increment ``field`` up to ``MAX_XP`` without shrinking values >= ``MAX_XP``."""
+    field_val = {"$ifNull": [f"${field}", 0]}
+    return {
+        "$cond": {
+            "if": {"$gte": [field_val, MAX_XP]},
+            "then": field_val,
+            "else": {"$min": [{"$add": [field_val, gain]}, MAX_XP]},
+        }
+    }
+
+
+def _pipeline_literal(value):
+    if isinstance(value, (dict, list)) or (isinstance(value, str) and value.startswith("$")):
+        return {"$literal": value}
+    return value
+
+
 def is_db_available(bot) -> bool:
     return getattr(bot, "mongo_client", None) is not None
 
@@ -83,32 +190,44 @@ def _get_db(bot):
 
 
 async def ensure_indexes(bot) -> bool:
-    global _indexes_ready, _index_lock
-    if not is_db_available(bot):
+    client = getattr(bot, "mongo_client", None)
+    if client is None:
         return False
-    if _indexes_ready:
+    client_id = _track_client(client)
+    if client_id in _indexes_ready_clients:
         return True
 
-    if _index_lock is None:
-        _index_lock = asyncio.Lock()
+    loop_id = id(asyncio.get_running_loop())
+    lock_key = (loop_id, client_id)
+    lock = _index_locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _index_locks[lock_key] = lock
 
-    async with _index_lock:
-        if _indexes_ready:
-            return True
-        db = _get_db(bot)
-        if db is None:
+    async with lock:
+        current_client = getattr(bot, "mongo_client", None)
+        if current_client is None:
             return False
+        if current_client is not client:
+            return await ensure_indexes(bot)
+        if client_id in _indexes_ready_clients:
+            return True
+        db = current_client[DB_NAME]
         try:
             async def _create() -> None:
                 configs = db[CONFIGS_COLLECTION]
                 users = db[USERS_COLLECTION]
                 await configs.create_index([("guild_id", 1)], unique=True)
                 await users.create_index([("guild_id", 1), ("user_id", 1)], unique=True)
-                await users.create_index([("guild_id", 1), ("in_server", 1), ("xp", -1)])
-                await users.create_index([("guild_id", 1), ("in_server", 1), ("vc_xp", -1)])
+                # Compound indexes match (guild_id, in_server=True) + sort (score DESC, user_id ASC)
+                # and tie-break rank counts without blocking sorts.
+                await users.create_index([("guild_id", 1), ("in_server", 1), ("xp", -1), ("user_id", 1)])
+                await users.create_index([("guild_id", 1), ("in_server", 1), ("vc_xp", -1), ("user_id", 1)])
 
             await asyncio.wait_for(_create(), timeout=DB_TIMEOUT)
-            _indexes_ready = True
+            _indexes_ready_clients.add(client_id)
+            for key in [k for k in _index_locks if k[1] == client_id]:
+                _index_locks.pop(key, None)
             return True
         except (PyMongoError, asyncio.TimeoutError) as exc:
             logger.warning("Failed to create level system indexes: %s", exc)
@@ -116,6 +235,15 @@ async def ensure_indexes(bot) -> bool:
 
 
 async def get_guild_config(bot, guild_id: int) -> dict:
+    client = getattr(bot, "mongo_client", None)
+    if client is None:
+        return _copy_default_config(guild_id)
+    client_id = _track_client(client)
+    cached = _get_cached_config(client_id, guild_id)
+    if cached is not None:
+        return cached
+
+    cache_version = _config_cache_version
     if not await ensure_indexes(bot):
         return _copy_default_config(guild_id)
     db = _get_db(bot)
@@ -139,7 +267,14 @@ async def get_guild_config(bot, guild_id: int) -> dict:
 
         doc = await asyncio.wait_for(_fetch(), timeout=DB_TIMEOUT)
         defaults = _copy_default_config(guild_id)
-        return {**defaults, **(doc or {})}
+        config = {**defaults, **(doc or {})}
+        if (
+            doc is not None
+            and _config_cache_version == cache_version
+            and getattr(bot, "mongo_client", None) is client
+        ):
+            _set_cached_config(client_id, guild_id, config)
+        return copy.deepcopy(config)
     except (PyMongoError, asyncio.TimeoutError) as exc:
         logger.warning("Failed to fetch guild config for guild=%s: %s", guild_id, exc)
         return _copy_default_config(guild_id)
@@ -162,6 +297,7 @@ async def update_guild_config(bot, guild_id: int, updates: dict) -> bool:
         update_doc["$setOnInsert"] = set_on_insert
     if not update_doc:
         return True
+    invalidate_guild_config_cache(guild_id, bot=bot)
     try:
         await asyncio.wait_for(
             db[CONFIGS_COLLECTION].update_one(
@@ -175,6 +311,8 @@ async def update_guild_config(bot, guild_id: int, updates: dict) -> bool:
     except (PyMongoError, asyncio.TimeoutError) as exc:
         logger.warning("Failed to update guild config for guild=%s: %s", guild_id, exc)
         return False
+    finally:
+        invalidate_guild_config_cache(guild_id, bot=bot)
 
 
 async def get_user_data(bot, guild_id: int, user_id: int) -> dict:
@@ -254,6 +392,9 @@ async def grant_xp_atomic(
     if db is None:
         return None
     now_utc = _to_utc(now)
+    safe_xp_gain = min(max(0, xp_gain), MAX_XP)
+    safe_vc_xp_gain = min(max(0, vc_xp_gain), MAX_XP)
+
     base_filter = {"guild_id": guild_id, "user_id": user_id}
     query: dict = dict(base_filter)
     if cooldown_field and cooldown_seconds > 0:
@@ -264,17 +405,20 @@ async def grant_xp_atomic(
             {cooldown_field: {"$lte": cutoff}},
         ]
 
-    inc_fields: dict[str, int] = {"xp": xp_gain}
-    if vc_xp_gain:
-        inc_fields["vc_xp"] = vc_xp_gain
-
-    set_fields: dict = {"in_server": True}
-    if cooldown_field:
-        set_fields[cooldown_field] = now_utc
+    # Aggregation-pipeline update caps organic xp/vc_xp atomically at MAX_XP while
+    # leaving values >= MAX_XP (e.g. admin set_level) intact and always applying extra_set.
+    set_stage: dict = {"in_server": True}
     if extra_set:
-        set_fields.update(extra_set)
+        for key, value in extra_set.items():
+            set_stage[key] = _pipeline_literal(value)
+    if cooldown_field:
+        set_stage[cooldown_field] = now_utc
+    if safe_xp_gain > 0:
+        set_stage["xp"] = _pipeline_capped_inc_expr("xp", safe_xp_gain)
+    if safe_vc_xp_gain > 0:
+        set_stage["vc_xp"] = _pipeline_capped_inc_expr("vc_xp", safe_vc_xp_gain)
 
-    update_doc = {"$inc": inc_fields, "$set": set_fields}
+    update_pipeline = [{"$set": set_stage}]
 
     try:
         async def _grant() -> dict | None:
@@ -290,7 +434,7 @@ async def grant_xp_atomic(
             try:
                 return await users.find_one_and_update(
                     query,
-                    update_doc,
+                    update_pipeline,
                     upsert=False,
                     return_document=ReturnDocument.AFTER,
                 )
@@ -304,6 +448,9 @@ async def grant_xp_atomic(
 
 
 async def claim_level_up(bot, guild_id: int, user_id: int, new_level: int) -> dict | None:
+    target_level = min(new_level, MAX_LEVEL)
+    if target_level <= 0:
+        return None
     if not await ensure_indexes(bot):
         return None
     db = _get_db(bot)
@@ -316,11 +463,12 @@ async def claim_level_up(bot, guild_id: int, user_id: int, new_level: int) -> di
                     "guild_id": guild_id,
                     "user_id": user_id,
                     "$or": [
-                        {"level": {"$lt": new_level}},
+                        {"level": {"$lt": target_level}},
+                        {"level": None},
                         {"level": {"$exists": False}},
                     ],
                 },
-                {"$set": {"level": new_level}},
+                {"$set": {"level": target_level}},
                 return_document=ReturnDocument.AFTER,
             ),
             timeout=DB_TIMEOUT,
@@ -330,7 +478,7 @@ async def claim_level_up(bot, guild_id: int, user_id: int, new_level: int) -> di
             "Failed to claim level-up for guild=%s user=%s level=%s: %s",
             guild_id,
             user_id,
-            new_level,
+            target_level,
             exc,
         )
         return None
@@ -342,11 +490,14 @@ async def set_member_in_server(bot, guild_id: int, user_id: int, in_server: bool
     db = _get_db(bot)
     if db is None:
         return False
+    updates: dict = {"in_server": in_server}
+    if not in_server:
+        updates["last_vc_join"] = None
     try:
         await asyncio.wait_for(
             db[USERS_COLLECTION].update_one(
                 {"guild_id": guild_id, "user_id": user_id},
-                {"$set": {"in_server": in_server}},
+                {"$set": updates},
                 upsert=False,
             ),
             timeout=DB_TIMEOUT,
@@ -374,13 +525,16 @@ async def get_top_users(
     db = _get_db(bot)
     if db is None:
         return None
+    if limit <= 0:
+        return []
+    safe_skip = max(0, skip)
     sort_field = "vc_xp" if sort_by_vc else "xp"
     try:
         cursor = (
             db[USERS_COLLECTION]
             .find({"guild_id": guild_id, "in_server": True})
             .sort([(sort_field, -1), ("user_id", 1)])
-            .skip(skip)
+            .skip(safe_skip)
             .limit(limit)
         )
         return await asyncio.wait_for(cursor.to_list(length=limit), timeout=DB_TIMEOUT)
@@ -410,12 +564,18 @@ async def get_user_rank(
                     {"guild_id": guild_id, "user_id": user_id}
                 )
                 user = {**_copy_default_user(guild_id, user_id), **(doc or {})}
-                resolved_score = user.get(sort_field, 0)
+                raw_score = user.get(sort_field)
+                resolved_score = 0 if raw_score is None else raw_score
+            # Match get_top_users() filter (in_server: True) and tie-break order
+            # (score DESC, user_id ASC).
             count = await db[USERS_COLLECTION].count_documents(
                 {
                     "guild_id": guild_id,
                     "in_server": True,
-                    sort_field: {"$gt": resolved_score},
+                    "$or": [
+                        {sort_field: {"$gt": resolved_score}},
+                        {sort_field: resolved_score, "user_id": {"$lt": user_id}},
+                    ],
                 }
             )
             return count + 1
@@ -424,3 +584,4 @@ async def get_user_rank(
     except (PyMongoError, asyncio.TimeoutError) as exc:
         logger.warning("Failed to compute rank for guild=%s user=%s: %s", guild_id, user_id, exc)
         return None
+

@@ -87,7 +87,8 @@ class XPModal(ui.Modal):
             user_data = await database.get_user_data(self.bot, self.guild.id, self.user.id)
             current_xp = user_data.get("xp", 0)
             if self.action == "add_xp":
-                new_xp = max(0, current_xp + val)
+                upper_bound = MAX_XP if current_xp <= MAX_XP else xp_for_level(MAX_LEVEL)
+                new_xp = min(upper_bound, max(0, current_xp + val))
                 new_level = level_from_xp(new_xp)
                 msg = f"✅ Added {val:,} XP to {self.user.mention} (Total: {new_xp:,}, Level {new_level})."
             else:
@@ -272,6 +273,10 @@ class XPManagementView(AdminConfigView):
                 ephemeral=True,
             )
             return
+
+        core_cog = self.bot.get_cog("LevelSystemCore")
+        if core_cog is not None and hasattr(core_cog, "clear_user_cooldowns"):
+            core_cog.clear_user_cooldowns(self.guild.id, user.id)
 
         await self.swap_view(
             interaction,

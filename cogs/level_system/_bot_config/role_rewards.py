@@ -86,7 +86,7 @@ class MapRoleModal(ui.Modal, title="Map Role Reward"):
             return
 
         view = RoleSelectView(self.bot, self.guild, self.config, self.invoker_id, level)
-        if self.source_view is not None:
+        if self.source_view is not None and not self.source_view.is_finished():
             await self.source_view.swap_view(interaction, view)
             return
 

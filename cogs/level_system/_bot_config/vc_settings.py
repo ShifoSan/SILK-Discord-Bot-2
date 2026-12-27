@@ -12,6 +12,9 @@ from .base import (
 )
 
 
+MAX_VC_XP_PER_MINUTE = 10_000
+
+
 class VCRateModal(ui.Modal, title="VC XP Rate"):
     rate_input = ui.TextInput(
         label="XP per Minute",
@@ -40,11 +43,11 @@ class VCRateModal(ui.Modal, title="VC XP Rate"):
             return
         try:
             rate = int(self.rate_input.value.strip())
-            if rate < 0:
+            if rate < 0 or rate > MAX_VC_XP_PER_MINUTE:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
-                "❌ Please enter a valid non-negative integer.",
+                f"❌ Please enter an integer between 0 and {MAX_VC_XP_PER_MINUTE:,}.",
                 ephemeral=True,
             )
             return

@@ -10,6 +10,8 @@ from .base import (
     guild_icon_url,
 )
 
+MAX_COOLDOWN_SECONDS = 604_800  # 7 days; prevents datetime.timedelta OverflowError.
+
 _COOLDOWN_FIELDS = {
     "text": ("text_cooldown", "Text Cooldown"),
     "reaction": ("reaction_cooldown", "Reaction Cooldown"),
@@ -52,11 +54,11 @@ class CooldownModal(ui.Modal):
             return
         try:
             cd = int(self.cd_input.value.strip())
-            if cd < 0:
+            if cd < 0 or cd > MAX_COOLDOWN_SECONDS:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
-                "❌ Please enter a valid non-negative integer.",
+                f"❌ Please enter an integer between 0 and {MAX_COOLDOWN_SECONDS:,} seconds.",
                 ephemeral=True,
             )
             return

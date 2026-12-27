@@ -131,7 +131,7 @@ class SpamFiltersView(AdminConfigView):
         channel = self._channel_select.values[0]
         blacklist = list(self.config.get("spam_channels_blacklist") or [])
         if channel.id in blacklist:
-            blacklist.remove(channel.id)
+            blacklist = [cid for cid in blacklist if cid != channel.id]
             msg = f"✅ Removed {channel.mention} from blacklist."
         else:
             blacklist.append(channel.id)

@@ -153,6 +153,8 @@ class AdminConfigView(ui.LayoutView):
         interaction: discord.Interaction,
         next_view: "AdminConfigView",
     ) -> None:
+        if self.is_finished():
+            return
         self.stop()
         next_view.message = self.message
         try:

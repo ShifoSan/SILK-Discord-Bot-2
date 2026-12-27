@@ -141,6 +141,7 @@ class LeaderboardPaginationView(discord.ui.View):
         self.limit = 10
         self.has_next = False
         self.message: discord.Message | None = None
+        self._lock = asyncio.Lock()
 
     async def generate_embed(self, guild: discord.Guild) -> discord.Embed:
         users = await database.get_top_users(
@@ -180,12 +181,37 @@ class LeaderboardPaginationView(discord.ui.View):
             rank = (self.current_page * self.limit) + i + 1
             member = guild.get_member(u["user_id"])
             name = member.display_name if member else f"Unknown User ({u['user_id']})"
-            xp = u.get("vc_xp", 0) if self.sort_by_vc else u.get("xp", 0)
-            level = level_from_xp(u.get("xp", 0))
-            lines.append(f"**#{rank}** | {name} - Lvl {level} | {xp} XP")
+            xp = (u.get("vc_xp") if self.sort_by_vc else u.get("xp")) or 0
+            level = level_from_xp(u.get("xp") or 0)
+            lines.append(f"**#{rank}** | {name} - Lvl {level} | {xp:,} XP")
 
         embed.description += "\n\n" + "\n".join(lines)
         return embed
+
+    async def _change_page(self, interaction: discord.Interaction, delta: int) -> None:
+        await interaction.response.defer()
+        if interaction.guild is None or self.is_finished():
+            return
+        if self._lock.locked():
+            return
+        async with self._lock:
+            if self.is_finished():
+                return
+            if delta < 0 and self.current_page <= 0:
+                return
+            if delta > 0 and not self.has_next:
+                return
+            prev_page = self.current_page
+            self.current_page += delta
+            embed = await self.generate_embed(interaction.guild)
+            if self.is_finished():
+                return
+            target_msg = interaction.message or self.message
+            if target_msg is not None:
+                try:
+                    await target_msg.edit(embed=embed, view=self)
+                except (discord.NotFound, discord.HTTPException):
+                    self.current_page = prev_page
 
     @discord.ui.button(emoji="⬅️", style=discord.ButtonStyle.secondary)
     async def prev_button(
@@ -193,18 +219,7 @@ class LeaderboardPaginationView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer()
-        if interaction.guild is None:
-            return
-        if self.current_page > 0:
-            self.current_page -= 1
-            embed = await self.generate_embed(interaction.guild)
-            target_msg = interaction.message or self.message
-            if target_msg is not None:
-                try:
-                    await target_msg.edit(embed=embed, view=self)
-                except (discord.NotFound, discord.HTTPException):
-                    pass
+        await self._change_page(interaction, -1)
 
     @discord.ui.button(emoji="➡️", style=discord.ButtonStyle.secondary)
     async def next_button(
@@ -212,18 +227,7 @@ class LeaderboardPaginationView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer()
-        if interaction.guild is None:
-            return
-        if self.has_next:
-            self.current_page += 1
-            embed = await self.generate_embed(interaction.guild)
-            target_msg = interaction.message or self.message
-            if target_msg is not None:
-                try:
-                    await target_msg.edit(embed=embed, view=self)
-                except (discord.NotFound, discord.HTTPException):
-                    pass
+        await self._change_page(interaction, 1)
 
     async def on_timeout(self) -> None:
         changed = False
@@ -255,12 +259,12 @@ class LevelSystemCommands(_LevelBaseCog):
         if not database.is_db_available(self.bot):
             try:
                 await interaction.followup.send(embed=_db_unavailable_embed())
-            except discord.NotFound:
+            except (discord.NotFound, discord.HTTPException):
                 pass
             return
 
         user_data = await database.get_user_data(self.bot, interaction.guild_id, target.id)
-        current_xp = user_data.get("xp", 0)
+        current_xp = user_data.get("xp") or 0
         rank_pos = await database.get_user_rank(
             self.bot,
             interaction.guild_id,
@@ -271,36 +275,59 @@ class LevelSystemCommands(_LevelBaseCog):
         if rank_pos is None:
             try:
                 await interaction.followup.send(embed=_db_unavailable_embed())
-            except discord.NotFound:
+            except (discord.NotFound, discord.HTTPException):
                 pass
             return
 
         level = level_from_xp(current_xp)
         next_level_xp = xp_for_level(level + 1)
+        avatar_asset = target.display_avatar.replace(size=512, static_format="png")
+        avatar_url = str(avatar_asset)
+        header_text = "PLAYER STATUS"
 
-        try:
-            avatar_bytes = await asyncio.wait_for(
-                target.display_avatar.replace(size=512, static_format="png").read(),
-                timeout=5.0,
-            )
-        except (discord.HTTPException, asyncio.TimeoutError):
-            avatar_bytes = b""
-
-        image_bytes = await asyncio.to_thread(
-            image_gen.generate_rank_card,
-            target.display_name,
-            avatar_bytes,
-            level,
-            current_xp,
-            next_level_xp,
-            rank_pos,
+        image_bytes = image_gen.get_cached_card(
+            user_id=target.id,
+            xp=current_xp,
+            level=level,
+            rank=rank_pos,
+            display_name=target.display_name,
+            avatar_url=avatar_url,
+            header_text=header_text,
         )
+        if image_bytes is None:
+            try:
+                avatar_bytes = await asyncio.wait_for(avatar_asset.read(), timeout=5.0)
+                cache_avatar_url: str | None = avatar_url if avatar_bytes else None
+            except (discord.HTTPException, asyncio.TimeoutError):
+                avatar_bytes = b""
+                cache_avatar_url = None
 
-        file = discord.File(fp=image_bytes, filename="rank.webp")
+            image_bytes = await asyncio.to_thread(
+                image_gen.generate_rank_card,
+                target.display_name,
+                avatar_bytes,
+                level,
+                current_xp,
+                next_level_xp,
+                rank_pos,
+                header_text=header_text,
+                user_id=target.id,
+                avatar_url=cache_avatar_url,
+            )
+
         try:
+            file = discord.File(fp=image_bytes, filename="rank.webp")
             await interaction.followup.send(file=file)
-        except discord.NotFound:
-            pass
+        except (discord.NotFound, discord.HTTPException) as exc:
+            logger.warning(
+                "Failed to send rank card in guild=%s user=%s: %s",
+                interaction.guild_id,
+                target.id,
+                exc,
+            )
+        finally:
+            if image_bytes is not None:
+                image_bytes.close()
 
     @app_commands.command(name="leaderboard", description="Displays the server leaderboard.")
     @app_commands.guild_only()
@@ -322,8 +349,12 @@ class LevelSystemCommands(_LevelBaseCog):
         try:
             msg = await interaction.followup.send(embed=embed, view=view, wait=True)
             view.message = msg
-        except discord.NotFound:
-            pass
+        except (discord.NotFound, discord.HTTPException) as exc:
+            logger.warning(
+                "Failed to send leaderboard in guild=%s: %s",
+                interaction.guild_id,
+                exc,
+            )
 
 
 class BotConfigCommand(_LevelBaseCog):
